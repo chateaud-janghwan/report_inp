@@ -76,6 +76,8 @@
   .log{font-family:var(--mono);font-size:12.5px;color:var(--sub);margin-top:14px;white-space:pre-wrap;line-height:1.7;padding:0 4px}
   .log b{color:var(--ink);font-weight:700} .log .e{color:var(--red)} .log .s{color:var(--blue)}
   .sig{margin-top:18px;text-align:right;font-family:var(--mono);font-size:11px;color:#B0B8C1;padding-right:4px}
+  .visit-counter{margin-left:6px}
+  .visit-counter b{font-weight:700;color:#8B95A1}
   code{font-family:var(--mono);background:#F2F4F6;border-radius:5px;padding:1px 5px;font-size:.92em}
 
 </style>
@@ -118,7 +120,7 @@
 
   <button class="go" id="go" disabled>업무현황 파일 만들기</button>
   <div class="log" id="log"></div>
-  <div class="sig">chateaud.</div>
+  <div class="sig">chateaud.<span class="visit-counter" id="visitCounter" hidden>· 방문 <b id="visitCount">0</b></span></div>
 </div>
 
 <script>
@@ -963,6 +965,24 @@ $("go").addEventListener("click",generate);
 
 renderIntake();
 initTemplate().then(updateGo);
+
+// ---- 방문자 카운터 ----
+(function visitorCounter(){
+  const box=document.querySelector("#visitCounter");
+  const out=document.querySelector("#visitCount");
+  if(!box||!out) return;
+  const counted=sessionStorage.getItem("kp_visit_counted");
+  const method=counted?"GET":"POST";
+  fetch("/api/hits",{method})
+    .then(res=>res.json())
+    .then(data=>{
+      if(!data||typeof data.count!=="number") return;
+      out.textContent=data.count.toLocaleString("ko-KR");
+      box.hidden=false;
+      sessionStorage.setItem("kp_visit_counted","1");
+    })
+    .catch(()=>{});
+})();
 </script>
 </body>
 </html>

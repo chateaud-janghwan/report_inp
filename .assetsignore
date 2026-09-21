@@ -1,0 +1,14 @@
+.git
+.git/**
+.wrangler
+.wrangler/**
+wrangler.toml
+worker.js
+docs
+docs/**
+test
+test/**
+README.md
+CHANGELOG.md
+LICENSE
+.gitignore
