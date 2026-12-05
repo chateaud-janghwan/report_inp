@@ -84,7 +84,7 @@
 <div class="wrap">
   <header>
     <p class="eyebrow">병동조제실 · 월간 집계</p>
-    <h1>업무현황 파일 생성기 <span style="font-size:.45em;font-weight:600;color:var(--muted,#8a8f98);vertical-align:middle">v3.6</span></h1>
+    <h1>업무현황 파일 생성기 <span style="font-size:.45em;font-weight:600;color:var(--muted,#8a8f98);vertical-align:middle">v3.7</span></h1>
   </header>
 
   <section class="card" id="tplCard">
@@ -728,6 +728,147 @@ async function healChartRanges(zip,S,cap){
   return n;
 }
 
+/* ---------- 비율 누적 과거 블록 복구 (v3.7) ----------
+   원작자 마스터의 옛 블록 일부가 F열에 '일별!F…' 라이브 수식을 그대로 들고 있어, 열 때마다 그 달이 아니라
+   "이번 달" 값으로 바뀌어 보였다(전월대비 이력이 틀어짐). 또 같은 달 블록이 두 번 만들어져 F가 0인 것도 있었다.
+   각 달의 값은 바로 다음 블록의 C열("지난달" 기준값)에 그대로 남아 있으므로, 그 값으로 F를 고정한다.
+   대상: 활성 블록보다 위에 있는 블록 중 ① F에 라이브 수식이 있거나 ② F 14칸이 전부 0/빈칸인 블록.   */
+async function healBiyulHistory(zip,S,activeStart){
+  if(!S["비율 누적"]||!activeStart) return {blocks:0,cells:0};
+  let bx=await zip.file(S["비율 누적"]).async("string");
+  let ss=[]; if(zip.file("xl/sharedStrings.xml")) ss=parseSharedStrings(await zip.file("xl/sharedStrings.xml").async("string"));
+  const mon=/^\d{1,2}월$/;
+  const heads=[...bx.matchAll(/<row r="(\d+)"/g)].map(m=>+m[1]).filter(r=>r<activeStart-1)
+    .filter(r=>mon.test(cellTextSync(bx,"C"+r,ss)||"")&&mon.test(cellTextSync(bx,"F"+r,ss)||""));
+  const allHeads=[...bx.matchAll(/<row r="(\d+)"/g)].map(m=>+m[1])
+    .filter(r=>mon.test(cellTextSync(bx,"C"+r,ss)||"")&&mon.test(cellTextSync(bx,"F"+r,ss)||""));
+  let blocks=0, cells=0;
+  for(const h of heads){
+    const live=[...Array(14).keys()].some(i=>/<f>일별!/.test(cellRaw(bx,"F"+(h+1+i))||""));
+    const empty=[...Array(14).keys()].every(i=>{ const v=cellVstr(bx,"F"+(h+1+i)); return v==null||+v===0; });
+    if(!live&&!empty) continue;
+    const want=cellTextSync(bx,"F"+h,ss);                       // 이 블록이 보여줘야 할 달
+    const src=allHeads.find(r=>r>h&&cellTextSync(bx,"C"+r,ss)===want);
+    if(!src) continue;
+    let did=0;
+    for(let i=0;i<14;i++){ const r=h+1+i, v=cellVstr(bx,"C"+(src+1+i)); if(v==null) continue;
+      const cur=cellRaw(bx,"F"+r); if(!cur) continue;
+      bx=setCell(bx,"F"+r,`<c r="F${r}"${styleOf(bx,"F"+r)}><v>${v}</v></c>`); did++;
+      const c=cellVstr(bx,"C"+r); if(c!=null&&+c!==0) bx=withCache(bx,"I"+r,(+v/+c)-1); }
+    if(did){ blocks++; cells+=did; }
+  }
+  if(blocks) zip.file(S["비율 누적"],bx);
+  return {blocks,cells};
+}
+
+/* ---------- 외부 링크 끊기 (v3.7) ----------
+   원작자 마스터에는 2009년 옛 파일(다른 PC 경로)을 가리키는 외부 링크가 남아 있어, 열 때마다
+   "외부 링크 업데이트" 경고가 뜬다. 엑셀의 [링크 끊기]와 같은 방식으로 정리한다:
+   - 그 링크를 쓰는 차트 계열은 저장된 값으로 고정(strRef→strLit, numRef→numLit, 계열 이름→값)
+   - 그 링크를 쓰는 셀 수식은 저장된 값만 남김
+   - workbook의 externalReferences·관계·외부링크 파트·Content_Types 등록·이름 정의를 삭제        */
+async function breakExternalLinks(zip){
+  const wbx=await zip.file("xl/workbook.xml").async("string");
+  const parts=Object.keys(zip.files).filter(p=>/^xl\/externalLinks\/externalLink\d+\.xml$/.test(p));
+  if(!parts.length && !/<externalReferences>/.test(wbx)) return {links:0,charts:0,cells:0};
+  const ext=/\[\d+\]/;
+  let charts=0, cells=0;
+  for(const p of Object.keys(zip.files).filter(p=>/^xl\/charts\/chart\d+\.xml$/.test(p))){
+    let cx=await zip.file(p).async("string"); if(!ext.test(cx)) continue; const before=cx;
+    cx=cx.replace(/<c:tx>\s*<c:strRef>\s*<c:f>[^<]*\[\d+\][^<]*<\/c:f>\s*(?:<c:strCache>([\s\S]*?)<\/c:strCache>)?\s*<\/c:strRef>\s*<\/c:tx>/g,
+      (m,cache)=>{ const v=cache&&cache.match(/<c:v>([^<]*)<\/c:v>/); return `<c:tx><c:v>${v?v[1]:""}</c:v></c:tx>`; });
+    cx=cx.replace(/<c:strRef>\s*<c:f>[^<]*\[\d+\][^<]*<\/c:f>\s*(?:<c:strCache>([\s\S]*?)<\/c:strCache>)?\s*(?:<c:extLst>[\s\S]*?<\/c:extLst>)?\s*<\/c:strRef>/g,
+      (m,cache)=>`<c:strLit>${cache||'<c:ptCount val="0"/>'}</c:strLit>`);
+    cx=cx.replace(/<c:numRef>\s*<c:f>[^<]*\[\d+\][^<]*<\/c:f>\s*(?:<c:numCache>([\s\S]*?)<\/c:numCache>)?\s*(?:<c:extLst>[\s\S]*?<\/c:extLst>)?\s*<\/c:numRef>/g,
+      (m,cache)=>`<c:numLit>${cache||'<c:ptCount val="0"/>'}</c:numLit>`);
+    // 확장 영역(필터된 계열 등)에 남은 외부 참조 식은 식만 지운다
+    cx=cx.replace(/<c15:f>[^<]*\[\d+\][^<]*<\/c15:f>/g,"");
+    if(cx!==before){ zip.file(p,cx); charts++; }
+  }
+  for(const p of Object.keys(zip.files).filter(p=>/^xl\/worksheets\/sheet\d+\.xml$/.test(p))){
+    let sx=await zip.file(p).async("string"); if(!ext.test(sx)) continue; const before=sx;
+    sx=sx.replace(/(<c r="[A-Z]+\d+"[^>]*>)<f[^>]*>[^<]*\[\d+\][^<]*<\/f>/g,(m,a)=>{ cells++; return a; });
+    if(sx!==before) zip.file(p,sx);
+  }
+  let wb=wbx.replace(/<externalReferences>[\s\S]*?<\/externalReferences>/,"")
+            .replace(/<definedName\b[^>]*>[^<]*\[\d+\][^<]*<\/definedName>/g,"")
+            .replace(/<definedNames>\s*<\/definedNames>/,"");
+  zip.file("xl/workbook.xml",wb);
+  if(zip.file("xl/_rels/workbook.xml.rels")){
+    const rl=await zip.file("xl/_rels/workbook.xml.rels").async("string");
+    zip.file("xl/_rels/workbook.xml.rels", rl.replace(/<Relationship\b[^>]*relationships\/externalLink"[^>]*\/>/g,"").replace(/<Relationship\b[^>]*Target="externalLinks\/[^"]*"[^>]*\/>/g,""));
+  }
+  for(const p of Object.keys(zip.files).filter(p=>p.startsWith("xl/externalLinks/"))) zip.remove(p);
+  let ct=await zip.file("[Content_Types].xml").async("string");
+  ct=ct.replace(/<Override PartName="\/xl\/externalLinks\/[^"]*"[^>]*\/>/g,"");
+  // 셀 수식을 지웠다면 계산 순서표(calcChain)가 없는 수식을 가리켜 엑셀이 '복구'를 띄울 수 있다 → 지운다(엑셀이 열 때 다시 만든다)
+  if(cells && zip.file("xl/calcChain.xml")){
+    zip.remove("xl/calcChain.xml");
+    ct=ct.replace(/<Override PartName="\/xl\/calcChain\.xml"[^>]*\/>/,"");
+    const rl=await zip.file("xl/_rels/workbook.xml.rels").async("string");
+    zip.file("xl/_rels/workbook.xml.rels", rl.replace(/<Relationship\b[^>]*Target="calcChain\.xml"[^>]*\/>/,""));
+  }
+  zip.file("[Content_Types].xml", ct);
+  return {links:parts.length, charts, cells};
+}
+
+/* ---------- 요약칸 캐시 재계산 (v3.7) ----------
+   일별 아래 요약칸(추가 평균 합·점유율·업무통계 행 등)과, 그것을 가리키는 다른 시트 셀(점유율1·2 최신 달,
+   업무통계, 통계파일용)은 수식 캐시가 지난달 값으로 남아 있었다. 엑셀에서 열면 재계산되지만,
+   열어 저장하지 않은 파일을 다음 달 마스터로 쓰면 12개월 표에 지난달 숫자가 굳는다.
+   그래서 이 영역의 "단순 수식"(셀 참조, SUM·AVERAGE, 사칙연산, 괄호)만 직접 계산해 캐시를 채운다.
+   계산할 수 없는 수식(다른 함수, 0으로 나눔 등)은 건드리지 않는다.                                   */
+function evalSimple(formula,get){
+  const s=formula.replace(/\$/g,""); let i=0;
+  const ws=()=>{ while(s[i]===" ")i++; };
+  const refRe=/^(?:'([^']+)'!|([^\s'!(),+\-*/:]+)!)?([A-Z]{1,3})(\d+)(?::([A-Z]{1,3})(\d+))?/;
+  const colN=c=>[...c].reduce((n,ch)=>n*26+ch.charCodeAt(0)-64,0), colS=n=>{let t="";while(n>0){const r=(n-1)%26;t=String.fromCharCode(65+r)+t;n=(n-1-r)/26;}return t;};
+  function range(sh,c1,r1,c2,r2){ const out=[]; for(let r=+r1;r<=+r2;r++) for(let c=colN(c1);c<=colN(c2);c++){ const v=get(sh,colS(c),r); if(v===undefined) throw 0; if(v!==null) out.push(v); } return out; }
+  function factor(){ ws();
+    if(s[i]==="("){ i++; const v=expr(); ws(); if(s[i++]!==")") throw 0; return v; }
+    if(s[i]==="-"){ i++; return -factor(); }
+    if(s[i]==="+"){ i++; return factor(); }
+    const n=s.slice(i).match(/^\d+(\.\d+)?([eE][+-]?\d+)?/); if(n){ i+=n[0].length; return +n[0]; }
+    const fn=s.slice(i).match(/^(SUM|AVERAGE)\(/i);
+    if(fn){ i+=fn[0].length; const vals=[];
+      while(true){ ws(); const m=s.slice(i).match(refRe);
+        if(m&&m[5]){ i+=m[0].length; vals.push(...range(m[1]||m[2]||null,m[3],m[4],m[5],m[6])); }
+        else vals.push(expr());
+        ws(); if(s[i]===","){ i++; continue; } if(s[i]===")"){ i++; break; } throw 0; }
+      if(fn[1].toUpperCase()==="SUM") return vals.reduce((a,b)=>a+b,0);
+      if(!vals.length) throw 0; return vals.reduce((a,b)=>a+b,0)/vals.length; }
+    const m=s.slice(i).match(refRe);
+    if(m&&!m[5]){ i+=m[0].length; const v=get(m[1]||m[2]||null,m[3],+m[4]); if(v===undefined) throw 0; return v||0; }
+    throw 0; }
+  function term(){ let v=factor(); while(true){ ws(); const op=s[i]; if(op!=="*"&&op!=="/") return v; i++; const r=factor();
+    if(op==="*") v*=r; else { if(r===0) throw 0; v/=r; } } }
+  function expr(){ let v=term(); while(true){ ws(); const op=s[i]; if(op!=="+"&&op!=="-") return v; i++; const r=term(); v=op==="+"?v+r:v-r; } }
+  try{ const v=expr(); ws(); return (i===s.length&&isFinite(v))?v:null; }catch(e){ return null; }
+}
+// 시트 XML에서 셀 숫자값 읽기: 없으면 null(빈칸), 문자열이면 undefined(계산 불가)
+function numAt(xml,col,row){ const raw=cellRaw(xml,col+row); if(!raw) return null;
+  if(/t="(s|inlineStr|str|e)"/.test(raw)) return undefined;
+  const v=raw.match(/<v>([^<]*)<\/v>/); if(!v) return raw.includes("<f")?undefined:null; const n=+v[1]; return isNaN(n)?undefined:n; }
+async function refreshSummaryCaches(zip,S,N){
+  if(!S["일별"]) return 0;
+  let il=await zip.file(S["일별"]).async("string"); let n=0;
+  const fcells=xml=>[...xml.matchAll(/<c r="([A-Z]+)(\d+)"[^>]*><f>([^<]+)<\/f>/g)].map(m=>({c:m[1],r:+m[2],f:unesc(m[3])}));
+  // 1) 일별 요약칸(평균행 아래). 위→아래 의존이라 몇 번 돌려 수렴시킨다.
+  const own=fcells(il).filter(x=>x.r>5+N);
+  for(let pass=0;pass<3;pass++) for(const x of own){
+    const v=evalSimple(x.f,(sh,c,r)=>(sh&&sh!=="일별")?undefined:numAt(il,c,r));
+    if(v!=null){ const nx=withCache(il,x.c+x.r,v); if(nx!==il){ il=nx; if(pass===0)n++; } } }
+  zip.file(S["일별"],il);
+  // 2) 일별만 가리키는 다른 시트의 단순 수식
+  for(const name of ["점유율1","점유율2","업무통계","통계파일용","월평균추이"]){ if(!S[name]) continue;
+    let sx=await zip.file(S[name]).async("string"); let ch=false;
+    for(const x of fcells(sx)){ if(!x.f.includes("일별!")) continue;
+      const v=evalSimple(x.f,(sh,c,r)=>sh==="일별"?numAt(il,c,r):undefined);
+      if(v!=null){ const nx=withCache(sx,x.c+x.r,v); if(nx!==sx){ sx=nx; ch=true; n++; } } }
+    if(ch) zip.file(S[name],sx); }
+  return n;
+}
+
 /* ---------- 신규 형식(월평균추이·업무통계 '총 처방매수 추이' 포함) 차트 캐시 동기화 ---------- */
 async function syncMonthlyTrendCharts(zip,S){
   if(!S["월평균추이"]) return {charts:0, totalCharts:0};
@@ -865,7 +1006,7 @@ async function validateOutput(zip,S,y,m,days,prevStatsF,curStats,multi){
 async function generate(){
   clearLog();
   const {y,m}=target;
-  log(`<b>${y}년 ${m}월</b> 생성 시작… <span style="opacity:.55">(앱 v3.6 · 신규형식 대응)</span>`);
+  log(`<b>${y}년 ${m}월</b> 생성 시작… <span style="opacity:.55">(앱 v3.7)</span>`);
   const missing=["정규","추가","응급약","응급실퇴원약","퇴원약","외박약"].filter(c=>!store[c]);
   if(missing.length) log(`· 누락 파일: ${missing.map(c=>LABEL[c]).join(", ")} → 해당 항목 0 처리`,"e");
   if(!store["마약"]) log(`· 마약 파일 없음 → 마약 0 처리`,"e");
@@ -940,6 +1081,8 @@ async function generate(){
   const prevM = m===1?12:m-1, nextM = m===12?1:m+1;
   const curStats = monthlyStats(days);
   const biyul=await rollBiyul(zip,S,prevStatsF,curStats,days.length,`${prevM}월`,`${m}월`,`${nextM}월`);
+  if(biyul&&biyul.activeStart){ const hb=await healBiyulHistory(zip,S,biyul.activeStart);
+    if(hb.blocks) log(`· 복구: 비율 누적 과거 블록 ${hb.blocks}개가 '이번 달' 값을 따라가고 있어 그 달 값으로 고정(${hb.cells}칸)`,"s"); }
   await updateMonthLabels(zip,S,y,m);
 
   // 수식 캐시 채우기: 미리보기·보호된보기에서도 값이 보이게 (엑셀은 열 때 재계산으로 덮어씀)
@@ -973,6 +1116,8 @@ async function generate(){
       for(let i=0;i<14;i++){ if(curStats[i]!=null){ st=withCache(st,"B"+(3+i),curStats[i]*N); st=withCache(st,"C"+(3+i),curStats[i]); } }
       zip.file(S["통계파일용"],st); }
   }
+  const recalc=await refreshSummaryCaches(zip,S,days.length);
+  if(recalc) log(`· 요약칸 캐시 재계산: ${recalc}칸 (점유율·업무통계·통계파일용이 엑셀로 열기 전에도 이번 달 값)`,"s");
   const mtSync=await syncMonthlyTrendCharts(zip,S);
   log(`· 월평균추이·업무통계 차트 동기화: 추이 차트 ${mtSync.charts}개 갱신 (신규 '총 처방매수 추이' ${mtSync.totalCharts}개)`,"s");
 
@@ -982,6 +1127,11 @@ async function generate(){
   const mchart=multi?await appendMultiChart(zip,multi):false;
   if(multi&&multi.fellBack) log(`· multi 서식: 직전 블록에서 ${multi.fellBack}개를 못 찾아 기본값 사용 → 새 블록 서식이 어긋날 수 있습니다`,"e");
   log(`· multi: 주말블록+J~V표 ${multi?`추가(${multi.start}~${multi.end}행)`:"건너뜀"}, 차트 ${mchart?`복제(${mchart.src}→${mchart.newName})`:"건너뜀/수동필요"}`,"s");
+
+  // 2-z) 끊긴 외부 링크 정리 (열 때마다 뜨던 '외부 링크 업데이트' 경고 제거)
+  try{ const xl=await breakExternalLinks(zip);
+    if(xl.links||xl.charts||xl.cells) log(`· 외부 링크 정리: 옛 외부 파일 연결 ${xl.links}개 삭제${xl.charts?` · 그 링크를 쓰던 차트 ${xl.charts}개는 저장된 값으로 고정`:""}${xl.cells?` · 셀 ${xl.cells}칸은 값만 남김`:""}`,"s");
+  }catch(err){ log(`· 외부 링크 정리를 건너뜀: ${esc(err.message)}`,"e"); }
 
   // 3) 열 때 자동 재계산
   let wbx=await zip.file("xl/workbook.xml").async("string");
