@@ -76,8 +76,6 @@
   .log{font-family:var(--mono);font-size:12.5px;color:var(--sub);margin-top:14px;white-space:pre-wrap;line-height:1.7;padding:0 4px}
   .log b{color:var(--ink);font-weight:700} .log .e{color:var(--red)} .log .s{color:var(--blue)}
   .sig{margin-top:18px;text-align:right;font-family:var(--mono);font-size:11px;color:#B0B8C1;padding-right:4px}
-  .visit-counter{margin-left:6px}
-  .visit-counter b{font-weight:700;color:#8B95A1}
   code{font-family:var(--mono);background:#F2F4F6;border-radius:5px;padding:1px 5px;font-size:.92em}
 
 </style>
@@ -86,7 +84,7 @@
 <div class="wrap">
   <header>
     <p class="eyebrow">병동조제실 · 월간 집계</p>
-    <h1>업무현황 파일 생성기 <span style="font-size:.45em;font-weight:600;color:var(--muted,#8a8f98);vertical-align:middle">v3.5</span></h1>
+    <h1>업무현황 파일 생성기 <span style="font-size:.45em;font-weight:600;color:var(--muted,#8a8f98);vertical-align:middle">v3.6</span></h1>
   </header>
 
   <section class="card" id="tplCard">
@@ -120,7 +118,7 @@
 
   <button class="go" id="go" disabled>업무현황 파일 만들기</button>
   <div class="log" id="log"></div>
-  <div class="sig">chateaud.<span class="visit-counter" id="visitCounter" hidden>· 방문 <b id="visitCount">0</b></span></div>
+  <div class="sig">chateaud.</div>
 </div>
 
 <script>
@@ -711,14 +709,11 @@ async function appendMultiChart(zip,info){
   }catch(e){ return false; }
 }
 
-/* ---------- 복구: v3.3 이전에 만들어진 마스터의 깨진 차트 범위를 되돌린다 ----------
-   v3.2까지는 달 길이가 바뀔 때 차트의 일자범위 끝행이 따라오지 않아, 합계행(4+cap)이나
-   평균행(5+cap)까지 물고 있는 파일이 만들어졌다. 그대로 두면 delta 이동 때 한 칸씩
-   밀리기만 해서 버그가 다음 달로 계속 전파된다. 이동 전에 3+cap으로 되돌린다.       */
+/* ---------- 복구: 마스터의 깨진 일자범위(28일 고정 4:31, 합계/평균 혼입 4:34~36 등)를 4~(3+cap)으로 되돌린다 ---------- */
 async function healChartRanges(zip,S,cap){
-  const badEnds=[4+cap,5+cap], good=3+cap;
+  const good=3+cap;
   const fix=f=>f.replace(/(일별!\$?[A-Z]+\$?)4:(\$?[A-Z]+\$?)(\d+)(?!\d)/g,
-    (mm,a,b,r)=>badEnds.includes(+r)?`${a}4:${b}${good}`:mm);
+    (mm,a,b,r)=>{ const n=+r; return (n>=31 && n<=36 && n!==good)?`${a}4:${b}${good}`:mm; });
   let n=0;
   for(const p of Object.keys(zip.files).filter(p=>/xl\/charts\/chart\d+\.xml$/.test(p))){
     const cx=await zip.file(p).async("string");
@@ -731,6 +726,43 @@ async function healChartRanges(zip,S,cap){
     if(nx!==sx){ zip.file(S[nm],nx); n++; }
   }
   return n;
+}
+
+/* ---------- 신규 형식(월평균추이·업무통계 '총 처방매수 추이' 포함) 차트 캐시 동기화 ---------- */
+async function syncMonthlyTrendCharts(zip,S){
+  if(!S["월평균추이"]) return {charts:0, totalCharts:0};
+  const mx=await zip.file(S["월평균추이"]).async("string");
+  const ss=zip.file("xl/sharedStrings.xml")?parseSharedStrings(await zip.file("xl/sharedStrings.xml").async("string")):[];
+  const labels=[];
+  for(let r=2;r<=13;r++) labels.push(cellTextSync(mx,"A"+r,ss)||"");
+  const colVals={};
+  for(const c of ["B","C","D","E","F","G","H","I","J","K","L"]){
+    const arr=[];
+    for(let r=2;r<=13;r++) arr.push(cellVstr(mx,c+r));
+    colVals[c]=arr;
+  }
+  const strPts=labels.map((lb,i)=>`<c:pt idx="${i}"><c:v>${esc(lb)}</c:v></c:pt>`).join("");
+  let charts=0, totalCharts=0;
+  for(const p of Object.keys(zip.files).filter(p=>/xl\/charts\/chart\d+\.xml$/.test(p))){
+    let cx=await zip.file(p).async("string");
+    if(!cx.includes("월평균추이!")) continue;
+    let changed=false;
+    if(cx.includes("월평균추이!$L$2:$L$13")) totalCharts++;
+    // 카테고리(A2:A13) strCache 갱신
+    const nx1=cx.replace(/(<c:f>월평균추이!\$A\$2:\$A\$13<\/c:f>\s*<c:strCache>)[\s\S]*?(<\/c:strCache>)/g,
+      `$1<c:ptCount val="12"/>${strPts}$2`);
+    if(nx1!==cx){ cx=nx1; changed=true; }
+    // 값(B2:B13 ~ L2:L13) numCache 갱신
+    const nx2=cx.replace(/(<c:f>월평균추이!\$([B-L])\$2:\$\2\$13<\/c:f>\s*<c:numCache>(?:\s*<c:formatCode>[^<]*<\/c:formatCode>)?)[\s\S]*?(<\/c:numCache>)/g,
+      (mm,head,col,tail)=>{
+        const arr=colVals[col]; if(!arr) return mm;
+        const pts=arr.map((v,i)=>v!=null&&v!==""?`<c:pt idx="${i}"><c:v>${v}</c:v></c:pt>`:"").join("");
+        return `${head}<c:ptCount val="12"/>${pts}${tail}`;
+      });
+    if(nx2!==cx){ cx=nx2; changed=true; }
+    if(changed){ zip.file(p,cx); charts++; }
+  }
+  return {charts, totalCharts};
 }
 
 /* ---------- 자체검증: 완성된 zip을 열어보기 전에 규칙으로 훑는다 ----------
@@ -813,6 +845,19 @@ async function validateOutput(zip,S,y,m,days,prevStatsF,curStats,multi){
         W.push(`multi 12개월 추이표 '${names[k]}' 행의 ${m}월 값이 비었습니다` +
                (k===4?" — 이번 달에 평일 공휴일이 없으면 정상입니다":""));
   }
+
+  // 6) 신규 형식 핵심 차트('총 처방매수 추이': 월평균추이!$L$2:$L$13) 존재 여부 확인
+  let totalTrendCharts=0;
+  for(const p of Object.keys(zip.files).filter(p=>/xl\/charts\/chart\d+\.xml$/.test(p))){
+    const cx=await zip.file(p).async("string");
+    if(cx.includes("월평균추이!$L$2:$L$13")) totalTrendCharts++;
+  }
+  if(totalTrendCharts<2)
+    W.push(`신규 형식 '총 처방매수 추이' 차트가 ${totalTrendCharts}개만 감지되었습니다 (월평균추이·업무통계 각 1개, 총 2개 정상 — 신규 형식 마스터인지 확인하세요)`);
+  if(S["월평균추이"]){
+    const mAvg=await zip.file(S["월평균추이"]).async("string");
+    if(cellVstr(mAvg,"L13")===null) W.push(`월평균추이 L13(이번 달 총 처방매수) 캐시가 비었습니다`);
+  }
   return W;
 }
 
@@ -820,7 +865,7 @@ async function validateOutput(zip,S,y,m,days,prevStatsF,curStats,multi){
 async function generate(){
   clearLog();
   const {y,m}=target;
-  log(`<b>${y}년 ${m}월</b> 생성 시작… <span style="opacity:.55">(앱 v3.5)</span>`);
+  log(`<b>${y}년 ${m}월</b> 생성 시작… <span style="opacity:.55">(앱 v3.6 · 신규형식 대응)</span>`);
   const missing=["정규","추가","응급약","응급실퇴원약","퇴원약","외박약"].filter(c=>!store[c]);
   if(missing.length) log(`· 누락 파일: ${missing.map(c=>LABEL[c]).join(", ")} → 해당 항목 0 처리`,"e");
   if(!store["마약"]) log(`· 마약 파일 없음 → 마약 0 처리`,"e");
@@ -907,11 +952,29 @@ async function generate(){
     for(const c of VCOLS){ il=withCache(il,c+(4+N),colT[c]||0); il=withCache(il,c+(5+N),(colT[c]||0)/N); }
     il=withCache(il,"AA"+(4+N),aaT); il=withCache(il,"AA"+(5+N),aaT/N);
     for(let i=0;i<14;i++){ if(curStats[i]!=null){ il=withCache(il,"F"+(18+N+i),curStats[i]); il=withCache(il,"C"+(18+N+i),curStats[i]*N); } }
+    // 일별 H~R(19+N행) 및 월평균추이 B13:L13 캐시 채우기 (총 처방매수 추이 차트·연쇄생성 정합성 확보)
+    const mAvgIdx=[0,1,2,3,5,6,7,8,9,10,13];
+    const ilCols=["H","I","J","K","L","M","N","O","P","Q","R"];
+    const maCols=["B","C","D","E","F","G","H","I","J","K","L"];
+    for(let i=0;i<mAvgIdx.length;i++){
+      const v=curStats[mAvgIdx[i]];
+      if(v!=null) il=withCache(il,ilCols[i]+(19+N),v);
+    }
     zip.file(S["일별"],il);
+    if(S["월평균추이"]){
+      let ma=await zip.file(S["월평균추이"]).async("string");
+      for(let i=0;i<mAvgIdx.length;i++){
+        const v=curStats[mAvgIdx[i]];
+        if(v!=null) ma=withCache(ma,maCols[i]+"13",v);
+      }
+      zip.file(S["월평균추이"],ma);
+    }
     if(S["통계파일용"]){ let st=await zip.file(S["통계파일용"]).async("string");
       for(let i=0;i<14;i++){ if(curStats[i]!=null){ st=withCache(st,"B"+(3+i),curStats[i]*N); st=withCache(st,"C"+(3+i),curStats[i]); } }
       zip.file(S["통계파일용"],st); }
   }
+  const mtSync=await syncMonthlyTrendCharts(zip,S);
+  log(`· 월평균추이·업무통계 차트 동기화: 추이 차트 ${mtSync.charts}개 갱신 (신규 '총 처방매수 추이' ${mtSync.totalCharts}개)`,"s");
 
   log(`· history 롤링: 월평균추이·점유율1·점유율2 ${rolled}시트 + 전월대비(비율누적) ${biyul?(biyul.prestaged?`선준비 블록 활성화(${prevM}→${m}월)`:`새 블록(${prevM}→${m}월)`)+`, 직전 ${biyul.froze}칸 동결, 다음달 선준비`:"건너뜀"} + 월 제목 갱신`,"s");
 
@@ -942,19 +1005,22 @@ async function generate(){
   const url=URL.createObjectURL(blob); const a=document.createElement("a");
   a.href=url; a.download=fname; a.click(); URL.revokeObjectURL(url);
   log(`<b>완료.</b> ${fname} 내려받음. 엑셀에서 열면 일별·차트·전월대비·12개월 추이가 자동 갱신됩니다.`,"s");
+  try{ fetch("/api/hits",{method:"POST"}).catch(()=>{}); }catch(e){}
 }
 
 /* ---------- 드롭/입력 바인딩 ---------- */
 function wireDrop(zoneId,inputId,handler){
   const z=$(zoneId),inp=$(inputId);
-  z.addEventListener("click",()=>inp.click());
-  inp.addEventListener("change",e=>handler([...e.target.files]));
+  // <label>이 내부 <input> 클릭을 기본 전달하므로, label이 아닌 경우에만 수동 click()
+  if(z.tagName!=="LABEL") z.addEventListener("click",()=>inp.click());
+  inp.addEventListener("change",e=>{ const files=[...e.target.files]; e.target.value=""; if(files.length) handler(files); });
   ["dragenter","dragover"].forEach(ev=>z.addEventListener(ev,e=>{e.preventDefault();z.classList.add("over");}));
   ["dragleave","drop"].forEach(ev=>z.addEventListener(ev,e=>{e.preventDefault();z.classList.remove("over");}));
-  z.addEventListener("drop",e=>handler([...e.dataTransfer.files]));
+  z.addEventListener("drop",e=>{ const files=[...e.dataTransfer.files]; if(files.length) handler(files); });
 }
 wireDrop("rawDrop","rawInput",ingest);
 wireDrop("tplDrop","tplInput",async files=>{
+  if(!files||!files.length) return;
   templateBytes=new Uint8Array(await files[0].arrayBuffer());
   $("tplState").textContent=`불러옴: ${files[0].name}`;
   $("tplDrop").querySelector("strong").textContent="업로드 완료";
@@ -965,24 +1031,6 @@ $("go").addEventListener("click",generate);
 
 renderIntake();
 initTemplate().then(updateGo);
-
-// ---- 방문자 카운터 ----
-(function visitorCounter(){
-  const box=document.querySelector("#visitCounter");
-  const out=document.querySelector("#visitCount");
-  if(!box||!out) return;
-  const counted=sessionStorage.getItem("kp_visit_counted");
-  const method=counted?"GET":"POST";
-  fetch("/api/hits",{method})
-    .then(res=>res.json())
-    .then(data=>{
-      if(!data||typeof data.count!=="number") return;
-      out.textContent=data.count.toLocaleString("ko-KR");
-      box.hidden=false;
-      sessionStorage.setItem("kp_visit_counted","1");
-    })
-    .catch(()=>{});
-})();
 </script>
 </body>
 </html>
